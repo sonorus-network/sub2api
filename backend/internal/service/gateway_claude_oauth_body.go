@@ -335,6 +335,10 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
 	}
 
 	userID := strings.TrimSpace(account.GetClaudeUserID())
+	persona := resolveClaudePersona(account)
+	if userID == "" && persona != nil {
+		userID = persona.ClientID
+	}
 	if userID == "" && fp != nil {
 		userID = fp.ClientID
 	}
@@ -356,7 +360,9 @@ func (s *GatewayService) buildOAuthMetadataUserID(parsed *ParsedRequest, account
 
 	// 根据指纹 UA 版本选择输出格式
 	var uaVersion string
-	if fp != nil {
+	if persona != nil {
+		uaVersion = persona.CLIVersion
+	} else if fp != nil {
 		uaVersion = ExtractCLIVersion(fp.UserAgent)
 	}
 	accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
@@ -397,7 +403,7 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
 	if systemPromptInjectionEnabled {
 		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
-		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks)
+		body = rewriteSystemForNonClaudeCodeWithPromptBlocksWithVersion(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks, claudePersonaCLIVersion(account))
 	}
 
 	normalizeOpts := claudeOAuthNormalizeOptions{}
@@ -460,6 +466,10 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 	}
 
 	userID := strings.TrimSpace(account.GetClaudeUserID())
+	persona := resolveClaudePersona(account)
+	if userID == "" && persona != nil {
+		userID = persona.ClientID
+	}
 	if userID == "" && fp != nil {
 		userID = fp.ClientID
 	}
@@ -477,7 +487,9 @@ func (s *GatewayService) buildOAuthMetadataUserIDFromBody(
 	sessionID := generateSessionUUID(seed)
 
 	var uaVersion string
-	if fp != nil {
+	if persona != nil {
+		uaVersion = persona.CLIVersion
+	} else if fp != nil {
 		uaVersion = ExtractCLIVersion(fp.UserAgent)
 	}
 	accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
@@ -770,13 +782,19 @@ func decodeClaudeOAuthSystemPromptCacheControl(raw json.RawMessage) (any, error)
 }
 
 func expandClaudeOAuthSystemPromptTextTemplate(body []byte, text string, expansionPrompt string) (string, error) {
+	return expandClaudeOAuthSystemPromptTextTemplateWithVersion(body, text, expansionPrompt, claude.EffectiveCLIVersion())
+}
+
+func expandClaudeOAuthSystemPromptTextTemplateWithVersion(body []byte, text string, expansionPrompt string, cliVersion string) (string, error) {
 	if text == "" {
 		return "", nil
 	}
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 	// 同一次展开内只取一次版本号，billing attribution / 指纹 / 占位符三处共用，
 	// 避免运行期版本翻转瞬间取到不同值。
-	cliVersion := claude.EffectiveCLIVersion()
+	if strings.TrimSpace(cliVersion) == "" {
+		cliVersion = claude.EffectiveCLIVersion()
+	}
 	billingText, err := buildBillingAttributionText(body, cliVersion)
 	if err != nil {
 		return "", err
@@ -817,6 +835,10 @@ func defaultClaudeOAuthSystemPromptBlockConfig() []claudeOAuthSystemPromptBlockC
 }
 
 func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, expansionPrompt string, blocksConfig string) ([][]byte, error) {
+	return buildClaudeOAuthSystemPromptBlocksJSONWithVersion(body, expansionPrompt, blocksConfig, claude.EffectiveCLIVersion())
+}
+
+func buildClaudeOAuthSystemPromptBlocksJSONWithVersion(body []byte, expansionPrompt string, blocksConfig string, cliVersion string) ([][]byte, error) {
 	blocks, err := parseClaudeOAuthSystemPromptBlocksConfig(blocksConfig)
 	if err != nil {
 		return nil, err
@@ -837,7 +859,7 @@ func buildClaudeOAuthSystemPromptBlocksJSON(body []byte, expansionPrompt string,
 		if blockType != "text" {
 			return nil, fmt.Errorf("system block %d type %q is not supported", i, block.Type)
 		}
-		text, err := expandClaudeOAuthSystemPromptTextTemplate(body, block.Text, expansionPrompt)
+		text, err := expandClaudeOAuthSystemPromptTextTemplateWithVersion(body, block.Text, expansionPrompt, cliVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -911,6 +933,10 @@ func extractSystemTextAndCacheControl(system any) (string, any) {
 }
 
 func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expansionPrompt string, blocksConfig string) []byte {
+	return rewriteSystemForNonClaudeCodeWithPromptBlocksWithVersion(body, system, expansionPrompt, blocksConfig, claude.EffectiveCLIVersion())
+}
+
+func rewriteSystemForNonClaudeCodeWithPromptBlocksWithVersion(body []byte, system any, expansionPrompt string, blocksConfig string, cliVersion string) []byte {
 	system = normalizeSystemParam(system)
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
 
@@ -929,10 +955,10 @@ func rewriteSystemForNonClaudeCodeWithPromptBlocks(body []byte, system any, expa
 	//    缺失 billing block 的系统 payload 是 Anthropic 判定第三方的关键信号之一
 	//    （真实 CLI 每个请求都带）。新版 CLI 已取消 cch=... 签名字段，故 block 不再注入
 	//    cch（见 buildBillingAttributionText）。
-	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, blocksConfig)
+	systemBlocks, blockErr := buildClaudeOAuthSystemPromptBlocksJSONWithVersion(body, expansionPrompt, blocksConfig, cliVersion)
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build configured Claude OAuth system blocks: %v", blockErr)
-		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSON(body, expansionPrompt, "")
+		systemBlocks, blockErr = buildClaudeOAuthSystemPromptBlocksJSONWithVersion(body, expansionPrompt, "", cliVersion)
 	}
 	if blockErr != nil {
 		logger.LegacyPrintf("service.gateway", "Warning: failed to build default Claude OAuth system blocks: %v", blockErr)

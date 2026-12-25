@@ -117,8 +117,14 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 			// 当 metadata 透传开启时跳过重写
 			if !enableMPT {
 				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+				rewriteClientID, rewriteUA := fp.ClientID, fp.UserAgent
+				if mimicClaudeCode {
+					if p := resolveClaudePersona(account); p != nil {
+						rewriteClientID, rewriteUA = p.ClientID, p.UserAgent
+					}
+				}
+				if accountUUID != "" && rewriteClientID != "" {
+					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, rewriteClientID, rewriteUA); err == nil && len(newBody) > 0 {
 						body = newBody
 					}
 				}
@@ -130,6 +136,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// 请求体 x-anthropic-billing-header 的 cc_version 都源自这一个字符串，
 	// 避免运行期版本缓存翻转瞬间头/体版本自相矛盾（会被判非正版客户端）。
 	mimicUserAgent := claude.DefaultUserAgent()
+	mimicHeaders := claude.DefaultHeaders()
+	if mimicClaudeCode {
+		if p := resolveClaudePersona(account); p != nil {
+			mimicUserAgent = p.UserAgent
+			mimicHeaders = p.Headers()
+		}
+	}
 
 	// Mimicry may override the cached User-Agent later, even without a fingerprint.
 	body = syncOAuthBillingHeader(body, mimicUserAgent, tokenType, mimicClaudeCode, fingerprint, clientHeaders.Get("User-Agent"))
@@ -212,13 +225,13 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
 	if tokenType == "oauth" {
-		applyClaudeOAuthHeaderDefaults(req, mimicUserAgent)
+		applyClaudeOAuthHeaderDefaults(req, mimicUserAgent, mimicHeaders)
 	}
 
 	// OAuth + mimic Claude Code：强制注入 CLI 指纹相关 header
 	// （user-agent/x-stainless-*/x-app/Accept/x-stainless-helper-method/x-client-request-id）
 	if tokenType == "oauth" && mimicClaudeCode {
-		applyClaudeCodeMimicHeaders(req, reqStream, mimicUserAgent)
+		applyClaudeCodeMimicHeaders(req, reqStream, mimicUserAgent, mimicHeaders)
 	}
 
 	// 写入最终 anthropic-beta header
@@ -520,9 +533,12 @@ func filterSonnet55ToolsetBetaHeader(headers http.Header, body []byte, modelID s
 	}
 }
 
-func applyClaudeOAuthHeaderDefaults(req *http.Request, fallbackUA string) {
+func applyClaudeOAuthHeaderDefaults(req *http.Request, fallbackUA string, defaults map[string]string) {
 	if req == nil {
 		return
+	}
+	if len(defaults) == 0 {
+		defaults = claude.DefaultHeaders()
 	}
 	if ua := getHeaderRaw(req.Header, "User-Agent"); hasClaudeCLIThirdPartyMarker(ua) {
 		sanitized, _ := sanitizeClaudeOAuthUserAgentWithFallback(ua, fallbackUA)
@@ -531,7 +547,7 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request, fallbackUA string) {
 	if getHeaderRaw(req.Header, "Accept") == "" {
 		setHeaderRaw(req.Header, "Accept", "application/json")
 	}
-	for key, value := range claude.DefaultHeaders() {
+	for key, value := range defaults {
 		if value == "" {
 			continue
 		}
@@ -987,15 +1003,18 @@ var defaultDroppedBetasSet = buildBetaTokenSet(claude.DroppedBetas)
 // headers when using Claude Code-scoped OAuth credentials.
 // mimicUserAgent 由调用方在同一请求内取一次传入，保证出站 User-Agent 头与
 // 请求体 billing attribution 的 cc_version 版本号严格一致。
-func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgent string) {
+func applyClaudeCodeMimicHeaders(req *http.Request, isStream bool, mimicUserAgent string, defaults map[string]string) {
 	if req == nil {
 		return
 	}
+	if len(defaults) == 0 {
+		defaults = claude.DefaultHeaders()
+	}
 	// Start with the standard defaults (fill missing).
-	applyClaudeOAuthHeaderDefaults(req, mimicUserAgent)
+	applyClaudeOAuthHeaderDefaults(req, mimicUserAgent, defaults)
 	// Then force key headers to match Claude Code fingerprint regardless of what the client sent.
 	// 使用 resolveWireCasing 确保 key 与真实 wire format 一致（如 "x-app" 而非 "X-App"）
-	for key, value := range claude.DefaultHeaders() {
+	for key, value := range defaults {
 		if value == "" {
 			continue
 		}
