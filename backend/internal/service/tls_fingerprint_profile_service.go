@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"math/rand/v2"
+	"sort"
 	"sync"
 	"time"
 
@@ -145,8 +145,9 @@ func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.
 	return nil
 }
 
-// getRandomProfile 从本地缓存中随机选择一个 Profile
-func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
+// getDeterministicProfile 按账号 ID 从本地缓存中确定性地选择一个 Profile。
+// 同一个账号始终映射到同一个 TLS 指纹；不同账号分散到不同 Profile。
+func (s *TLSFingerprintProfileService) getDeterministicProfile(accountID int64) *tlsfingerprint.Profile {
 	s.localMu.RLock()
 	defer s.localMu.RUnlock()
 
@@ -154,18 +155,22 @@ func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profil
 		return nil
 	}
 
-	// 收集所有 profile
-	profiles := make([]*model.TLSFingerprintProfile, 0, len(s.localCache))
-	for _, p := range s.localCache {
+	ids := make([]int64, 0, len(s.localCache))
+	for id, p := range s.localCache {
 		if p != nil {
-			profiles = append(profiles, p)
+			ids = append(ids, id)
 		}
 	}
-	if len(profiles) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
-	return profiles[rand.IntN(len(profiles))].ToTLSProfile()
+	slot := accountID % int64(len(ids))
+	if slot < 0 {
+		slot = -slot
+	}
+	return s.localCache[ids[slot]].ToTLSProfile()
 }
 
 // ResolveTLSProfile 根据 Account 的配置解析出运行时 TLS Profile
@@ -185,8 +190,8 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 		}
 	}
 	if id == -1 {
-		// 随机选择一个 profile
-		if p := s.getRandomProfile(); p != nil {
+		// 按账号确定性选择 profile（替代逐请求随机，避免同一账号指纹抖动）
+		if p := s.getDeterministicProfile(account.ID); p != nil {
 			return p
 		}
 	}
