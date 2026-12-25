@@ -566,8 +566,14 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 			ctFingerprint = fp
 			if !ctEnableMPT {
 				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+				rewriteClientID, rewriteUA := fp.ClientID, fp.UserAgent
+				if mimicClaudeCode {
+					if p := resolveClaudePersona(account); p != nil {
+						rewriteClientID, rewriteUA = p.ClientID, p.UserAgent
+					}
+				}
+				if accountUUID != "" && rewriteClientID != "" {
+					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, rewriteClientID, rewriteUA); err == nil && len(newBody) > 0 {
 						body = newBody
 					}
 				}
@@ -583,6 +589,13 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	// 一致性铁律：同一次请求内只取一次 mimic UA，billing cc_version 与出站
 	// User-Agent 头共用这一个字符串（同 buildUpstreamRequest）。
 	ctMimicUserAgent := claude.DefaultUserAgent()
+	ctMimicHeaders := claude.DefaultHeaders()
+	if mimicClaudeCode {
+		if p := resolveClaudePersona(account); p != nil {
+			ctMimicUserAgent = p.UserAgent
+			ctMimicHeaders = p.Headers()
+		}
+	}
 	body = syncOAuthBillingHeader(body, ctMimicUserAgent, tokenType, mimicClaudeCode, billingFingerprint, clientHeaders.Get("User-Agent"))
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
@@ -643,12 +656,12 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
 	if tokenType == "oauth" {
-		applyClaudeOAuthHeaderDefaults(req, ctMimicUserAgent)
+		applyClaudeOAuthHeaderDefaults(req, ctMimicUserAgent, ctMimicHeaders)
 	}
 
 	// OAuth + mimic Claude Code：强制注入 CLI 指纹 header
 	if tokenType == "oauth" && mimicClaudeCode {
-		applyClaudeCodeMimicHeaders(req, false, ctMimicUserAgent)
+		applyClaudeCodeMimicHeaders(req, false, ctMimicUserAgent, ctMimicHeaders)
 	}
 
 	// 写入最终 anthropic-beta header（Del 一次避免白名单透传值残留）
