@@ -32,7 +32,8 @@ func TestIsHeaderOverrideEligible(t *testing.T) {
 		{"zhipu apikey", PlatformZhipu, AccountTypeAPIKey, true},
 		{"deepseek apikey", PlatformDeepseek, AccountTypeAPIKey, true},
 		{"opencode go apikey", PlatformOpenCodeGo, AccountTypeAPIKey, true},
-		{"anthropic oauth", PlatformAnthropic, AccountTypeOAuth, false},
+		{"anthropic oauth", PlatformAnthropic, AccountTypeOAuth, true},
+		{"anthropic setup-token", PlatformAnthropic, AccountTypeSetupToken, true},
 		{"openai oauth", PlatformOpenAI, AccountTypeOAuth, false},
 		{"kimi oauth", PlatformKimi, AccountTypeOAuth, false},
 		{"zhipu oauth", PlatformZhipu, AccountTypeOAuth, false},
@@ -72,8 +73,12 @@ func TestIsHeaderOverrideEnabled(t *testing.T) {
 		credKeyHeaderOverrideEnabled: false,
 	}).IsHeaderOverrideEnabled())
 
+	// OAuth 账号现在允许静态请求头覆写（变量仍仅限 api_key）
+	require.True(t, headerOverrideTestAccount(PlatformAnthropic, AccountTypeOAuth, map[string]any{
+		credKeyHeaderOverrideEnabled: true,
+	}).IsHeaderOverrideEnabled())
 	// 不符合平台/类型条件时即使配置了 true 也不启用
-	require.False(t, headerOverrideTestAccount(PlatformAnthropic, AccountTypeOAuth, map[string]any{
+	require.False(t, headerOverrideTestAccount(PlatformAnthropic, AccountTypeBedrock, map[string]any{
 		credKeyHeaderOverrideEnabled: true,
 	}).IsHeaderOverrideEnabled())
 	require.False(t, headerOverrideTestAccount(PlatformGemini, AccountTypeAPIKey, map[string]any{
@@ -174,14 +179,14 @@ func TestApplyHeaderOverridesNoOpPaths(t *testing.T) {
 		return h
 	}
 
-	// OAuth 账号：即使配置了覆写也不生效
+	// OAuth 账号：静态覆写生效
 	oauth := headerOverrideTestAccount(PlatformAnthropic, AccountTypeOAuth, map[string]any{
 		credKeyHeaderOverrideEnabled: true,
-		credKeyHeaderOverrides:       map[string]any{"user-agent": "hacked"},
+		credKeyHeaderOverrides:       map[string]any{"user-agent": "oauth-override/1.0"},
 	})
 	h := baseline()
 	oauth.ApplyHeaderOverrides(context.Background(), h)
-	require.Equal(t, "orig", h.Get("User-Agent"))
+	require.Equal(t, "oauth-override/1.0", h.Get("User-Agent"))
 
 	// 未启用开关
 	off := headerOverrideTestAccount(PlatformAnthropic, AccountTypeAPIKey, map[string]any{

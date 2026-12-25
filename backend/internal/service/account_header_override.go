@@ -71,15 +71,16 @@ func isHeaderOverrideBlockedName(lowerName string) bool {
 }
 
 // IsHeaderOverrideEligible 报告账号类型是否支持请求头覆写。
-// Anthropic / OpenAI / Kimi / Zhipu / DeepSeek 仅开放 api_key 账号；
-// Grok 额外开放 oauth 账号——
-// 订阅流量改发自定义转发地址时，通常需要补充中间层要求的准入头。
+// Anthropic 额外开放 oauth/setup_token 账号（实验：按账号覆盖出站 header）。
+// OpenAI / Kimi / Zhipu / DeepSeek 仅开放 api_key 账号；Grok 额外开放 oauth 账号。
 func (a *Account) IsHeaderOverrideEligible() bool {
 	if a == nil {
 		return false
 	}
 	switch {
-	case a.Platform == PlatformAnthropic, a.Platform == PlatformOpenAI, IsMultiProtocolAPIKeyProvider(a.Platform):
+	case a.Platform == PlatformAnthropic:
+		return a.Type == AccountTypeAPIKey || a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken
+	case a.Platform == PlatformOpenAI, IsMultiProtocolAPIKeyProvider(a.Platform):
 		return a.Type == AccountTypeAPIKey
 	case a.Platform == PlatformGrok:
 		return a.Type == AccountTypeAPIKey || a.Type == AccountTypeOAuth
